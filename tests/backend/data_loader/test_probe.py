@@ -473,6 +473,51 @@ class TestSqlDialects:
         )
         assert sql == "SELECT `a` FROM `ds.tbl` LIMIT 5"
 
+    @pytest.mark.parametrize(("op", "value", "where"), [
+        ("EQ", "line one\nline two", "`note` = 'line one\\nline two'"),
+        ("ILIKE", "a\nb", "LOWER(`note`) LIKE LOWER('%a\\nb%')"),
+        ("EQ", "cr\rhere", "`note` = 'cr\\rhere'"),
+        ("EQ", "tab\tafter", "`note` = 'tab\\tafter'"),
+    ])
+    def test_bigquery_escapes_line_breaks_in_string_literals(self, op, value, where):
+        # BigQuery rejects a raw line break inside a single-quoted literal, so a
+        # filter value that contains one is escaped to \n rather than passed
+        # through, which would otherwise make the query fail to parse.
+        sql = compile_probe_sql(
+            {"filters": [{"column": "note", "op": op, "value": value}]},
+            out_limit=10,
+            dialect=probe_utils.BIGQUERY,
+        )
+        assert sql == f"SELECT * FROM t WHERE {where} LIMIT 10"
+        assert "\n" not in sql and "\r" not in sql and "\t" not in sql
+
+    @pytest.mark.parametrize(("dialect", "value", "expected"), [
+        # A backslash is the LIKE escape on BigQuery and Databricks, so a value's
+        # own backslash is doubled: it then matches one literal backslash instead
+        # of escaping the wrapping % (a trailing backslash kept its wildcard) or,
+        # before a plain character, raising an invalid-pattern error.
+        (probe_utils.BIGQUERY, "a\\b",
+         r"SELECT * FROM t WHERE LOWER(`note`) LIKE LOWER('%a\\\\b%') LIMIT 10"),
+        (probe_utils.BIGQUERY, "ends\\",
+         r"SELECT * FROM t WHERE LOWER(`note`) LIKE LOWER('%ends\\\\%') LIMIT 10"),
+        (probe_utils.DATABRICKS, "a\\b",
+         r"SELECT * FROM t WHERE `note` ILIKE '%a\\\\b%' LIMIT 10"),
+        (probe_utils.DATABRICKS, "ends\\",
+         r"SELECT * FROM t WHERE `note` ILIKE '%ends\\\\%' LIMIT 10"),
+        # A % or _ in the value stays a wildcard, as in the inline loader path.
+        (probe_utils.BIGQUERY, "50%",
+         "SELECT * FROM t WHERE LOWER(`note`) LIKE LOWER('%50%%') LIMIT 10"),
+    ])
+    def test_escapes_backslash_in_contains_pattern_for_backslash_dialects(
+        self, dialect, value, expected
+    ):
+        sql = compile_probe_sql(
+            {"filters": [{"column": "note", "op": "ILIKE", "value": value}]},
+            out_limit=10,
+            dialect=dialect,
+        )
+        assert sql == expected
+
 
 # ------------------------------------------------------------------
 # Kusto — native KQL compiler
